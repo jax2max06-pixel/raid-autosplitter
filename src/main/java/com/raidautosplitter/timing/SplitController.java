@@ -18,6 +18,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
@@ -36,13 +37,19 @@ import lombok.extern.slf4j.Slf4j;
  *     <li><b>Undo</b>: an undone segment is not re-split; the next server split skips over it so
  *     later segments still land on their own rows.</li>
  *     <li><b>Pause</b>: no split is sent while LiveSplit is paused.</li>
- *     <li><b>Other attempts</b>: a running or paused attempt is only ever reset if this controller
- *     started it. A raid that begins while another attempt is in progress is not timed.</li>
+ *     <li><b>Other attempts</b>: a running or paused attempt is only ever controlled if this
+ *     controller started it. A raid that begins while another attempt is in progress is not
+ *     timed.</li>
  * </ul>
  *
+ * <p>An attempt is the controller's own only while LiveSplit confirms it: every attempt it starts
+ * is marked with a fresh UUID in a temporary LiveSplit custom variable, and that UUID, the endpoint
+ * and the attempt count must all match before anything is sent to it. The count alone is not enough,
+ * as a LiveSplit that was closed without saving counts the next attempt the same again.
+ *
  * <p>Commands are never queued or replayed. Every event is bound to the connection that was open
- * when it happened: if LiveSplit was unreachable then, or the connection, its address or the
- * raid's detector changed before the event was handled, no command is sent for it. A split dropped
+ * when it happened: if LiveSplit was unreachable then, or the connection or its address changed, or
+ * the action or raid was switched off before its commands are sent, none is sent. A split dropped
  * that way is skipped over by the next one. The only command sent on reconnecting is the release
  * of a game time pause that a lost connection may have left behind in the controller's own attempt.
  */
@@ -55,6 +62,9 @@ public class SplitController implements RaidEventSink
 
 	/** How often each raid was cancelled; an event from before the latest one is stale. */
 	private final ConcurrentMap<RaidType, Integer> cancellations = new ConcurrentHashMap<>();
+
+	/** How often each action's setting changed; an event from before the latest change is stale. */
+	private final ConcurrentMap<TimerAction, Integer> settingChanges = new ConcurrentHashMap<>();
 
 	/**
 	 * The last LiveSplit attempt this controller started. It outlives the raid, so a retry can
@@ -99,6 +109,15 @@ public class SplitController implements RaidEventSink
 		});
 	}
 
+	/**
+	 * Must be called whenever an action's setting changes. Events still waiting for that action are
+	 * dropped, even if it is switched back on before their turn comes.
+	 */
+	public void invalidatePending(TimerAction action)
+	{
+		settingChanges.merge(action, 1, Integer::sum);
+	}
+
 	/** Must be called whenever a LiveSplit connection opens. */
 	public void onConnected()
 	{
@@ -129,12 +148,20 @@ public class SplitController implements RaidEventSink
 		{
 			log.debug("Not connected to LiveSplit during {}", event);
 		}
-		return new Admission(event.getRaid(), session, cancellationsOf(event.getRaid()), settings);
+		TimerAction action = TimerAction.of(event);
+		// The setting is read last: if it is switched off in between, the older change count tells.
+		return new Admission(event.getRaid(), session, cancellationsOf(event.getRaid()), action, settingChangesOf(action),
+			action.isEnabled(settings));
 	}
 
 	private int cancellationsOf(RaidType raid)
 	{
 		return cancellations.getOrDefault(raid, 0);
+	}
+
+	private int settingChangesOf(TimerAction action)
+	{
+		return settingChanges.getOrDefault(action, 0);
 	}
 
 	/** Handles an event as it happens, without going through the executor. */
@@ -181,19 +208,34 @@ public class SplitController implements RaidEventSink
 		return admission.cancellations != cancellationsOf(admission.raid);
 	}
 
-	/** Reads the timer an event is about to act on, refusing if the event went stale meanwhile. */
-	private TimerSnapshot readTimer(Admission admission) throws LiveSplitException
+	/** Whether the event's action was on when it happened and has been ever since. */
+	private boolean isPermitted(Admission admission)
+	{
+		return admission.permitted && admission.action.isEnabled(settings)
+			&& admission.settingChanges == settingChangesOf(admission.action);
+	}
+
+	/** Reads the timer an event is about to act on. This blocks, so the event can go stale meanwhile. */
+	private static TimerSnapshot readTimer(Admission admission) throws LiveSplitException
 	{
 		if (admission.session == null)
 		{
 			throw new LiveSplitException("not connected when it happened");
 		}
-		TimerSnapshot now = TimerSnapshot.read(admission.session);
+		return TimerSnapshot.read(admission.session);
+	}
+
+	/** The last check before an event's commands are sent, after everything that can block. */
+	private void requireStillWanted(Admission admission) throws LiveSplitException
+	{
 		if (isCancelled(admission))
 		{
 			throw new LiveSplitException("its detector was switched off");
 		}
-		return now;
+		if (!isPermitted(admission))
+		{
+			throw new LiveSplitException(admission.action + " was switched off");
+		}
 	}
 
 	/**
@@ -242,7 +284,7 @@ public class SplitController implements RaidEventSink
 	{
 		// A new raid always supersedes whatever run was attached before.
 		attached = null;
-		if (!admission.autoStart || !settings.autoStart())
+		if (!isPermitted(admission))
 		{
 			return;
 		}
@@ -277,18 +319,20 @@ public class SplitController implements RaidEventSink
 		{
 			commands.add(LiveSplitCommands.setGameTime(event.getCumulativeMillis()));
 		}
+		OwnedAttempt started = new OwnedAttempt(session.endpointId(), before.getAttemptCount() + 1, UUID.randomUUID());
+		commands.add(LiveSplitCommands.setAttemptMarker(started.marker));
+		requireStillWanted(admission);
 		session.send(commands);
 
 		// Only an attempt LiveSplit confirms is owned. If the connection is lost before that, a
 		// running attempt could just as well be one the user started, so it is left alone.
 		TimerSnapshot after = TimerSnapshot.read(session);
-		if (after.getPhase() != TimerPhase.RUNNING || after.getSplitIndex() != 0
-			|| after.getAttemptCount() != before.getAttemptCount() + 1)
+		if (after.getPhase() != TimerPhase.RUNNING || after.getSplitIndex() != 0 || !started.isCurrent(session, after))
 		{
-			log.warn("LiveSplit did not start for {}: timer is {}", event.getRaid(), after);
+			log.warn("LiveSplit did not confirm the start for {}: timer is {}", event.getRaid(), after);
 			return;
 		}
-		owned = new OwnedAttempt(session.endpointId(), after.getAttemptCount());
+		owned = started;
 		attached = new AttachedRun(event.getRaid(), event.getRunId(), owned);
 		log.debug("Started LiveSplit attempt {} for {}", after.getAttemptCount(), event);
 	}
@@ -301,7 +345,7 @@ public class SplitController implements RaidEventSink
 			log.debug("No LiveSplit attempt attached for {}", event);
 			return;
 		}
-		if (!admission.autoSplit || !settings.autoSplit())
+		if (!isPermitted(admission))
 		{
 			return;
 		}
@@ -355,6 +399,7 @@ public class SplitController implements RaidEventSink
 			commands.add(LiveSplitCommands.setGameTime(event.getCumulativeMillis()));
 		}
 		commands.add(LiveSplitCommands.SPLIT);
+		requireStillWanted(admission);
 		if (syncTime || run.attempt.gameTimeMayBePaused)
 		{
 			commands.add(LiveSplitCommands.UNPAUSE_GAME_TIME);
@@ -379,7 +424,7 @@ public class SplitController implements RaidEventSink
 			return;
 		}
 		attached = null;
-		if (!admission.autoReset || !settings.autoReset())
+		if (!isPermitted(admission))
 		{
 			log.debug("{}; leaving LiveSplit for a manual reset", event);
 			return;
@@ -393,6 +438,7 @@ public class SplitController implements RaidEventSink
 		}
 		if (now.getPhase() == TimerPhase.RUNNING || now.getPhase() == TimerPhase.PAUSED)
 		{
+			requireStillWanted(admission);
 			admission.session.send(LiveSplitCommands.RESET);
 			log.debug("Reset LiveSplit after {}", event);
 		}
@@ -413,18 +459,20 @@ public class SplitController implements RaidEventSink
 		/** Bound to the connection that was open at the time; {@code null} when there was none. */
 		final LiveSplitSession session;
 		final int cancellations;
-		final boolean autoStart;
-		final boolean autoSplit;
-		final boolean autoReset;
+		final TimerAction action;
+		final int settingChanges;
+		/** Whether the action was switched on at the time. */
+		final boolean permitted;
 
-		Admission(RaidType raid, LiveSplitSession session, int cancellations, TimerSettings settings)
+		Admission(RaidType raid, LiveSplitSession session, int cancellations, TimerAction action, int settingChanges,
+			boolean permitted)
 		{
 			this.raid = raid;
 			this.session = session;
 			this.cancellations = cancellations;
-			this.autoStart = settings.autoStart();
-			this.autoSplit = settings.autoSplit();
-			this.autoReset = settings.autoReset();
+			this.action = action;
+			this.settingChanges = settingChanges;
+			this.permitted = permitted;
 		}
 	}
 
@@ -433,20 +481,26 @@ public class SplitController implements RaidEventSink
 	{
 		private final long endpointId;
 		private final int attemptCount;
+		/** Only this attempt is marked with it. */
+		final UUID marker;
 		/** True from sending a game time pause until LiveSplit confirms that it was released. */
 		boolean gameTimeMayBePaused;
 
-		OwnedAttempt(long endpointId, int attemptCount)
+		OwnedAttempt(long endpointId, int attemptCount, UUID marker)
 		{
 			this.endpointId = endpointId;
 			this.attemptCount = attemptCount;
+			this.marker = marker;
 		}
 
-		/** Whether this attempt is the one on screen, i.e. not reset and not another LiveSplit's. */
+		/**
+		 * Whether this attempt is the one on screen. The marker proves that this is still the same
+		 * LiveSplit; as a reset keeps the marker, the count proves that it is still the same attempt.
+		 */
 		boolean isCurrent(LiveSplitSession session, TimerSnapshot now)
 		{
 			return session.endpointId() == endpointId && now.getAttemptCount() == attemptCount
-				&& now.getPhase() != TimerPhase.NOT_RUNNING;
+				&& marker.toString().equals(now.getAttemptMarker()) && now.getPhase() != TimerPhase.NOT_RUNNING;
 		}
 	}
 

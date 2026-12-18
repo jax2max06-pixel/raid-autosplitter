@@ -6,12 +6,16 @@ package com.raidautosplitter.timing;
 
 import com.raidautosplitter.detection.RaidEvent;
 import com.raidautosplitter.detection.RaidType;
+import com.raidautosplitter.livesplit.LiveSplitCommands;
 import com.raidautosplitter.testing.FakeLiveSplit;
 import com.raidautosplitter.testing.FakeLiveSplit.Phase;
 import com.raidautosplitter.testing.InMemoryLiveSplitClient;
 import com.raidautosplitter.testing.TestTimerSettings;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -25,6 +29,8 @@ public class SplitControllerTest
 	/** Server cumulative times for the five segments of a recorded raid. */
 	private static final long[] TOTALS = {129_600L, 315_600L, 508_200L, 792_600L, 1_684_800L};
 	private static final long RUN = 7L;
+	/** Queries that read the timer once: phase, segment index, attempt count and attempt marker. */
+	private static final int SNAPSHOT = 4;
 
 	private final FakeLiveSplit liveSplit = new FakeLiveSplit(5);
 	private final InMemoryLiveSplitClient client = new InMemoryLiveSplitClient(liveSplit);
@@ -64,8 +70,8 @@ public class SplitControllerTest
 		assertEquals(1, liveSplit.count("starttimer"));
 		assertEquals("GameTime", liveSplit.timingMethod());
 		assertFalse(liveSplit.isGameTimePaused());
-		assertEquals(List.of("switchto gametime", "starttimer", "setgametime 0:00:00.000",
-			"pausegametime", "setgametime 0:02:09.600", "split", "unpausegametime"), liveSplit.actions().subList(0, 7));
+		assertEquals(List.of("switchto gametime", "starttimer", "setgametime 0:00:00.000", marking(liveSplit),
+			"pausegametime", "setgametime 0:02:09.600", "split", "unpausegametime"), liveSplit.actions().subList(0, 8));
 	}
 
 	@Test
@@ -170,7 +176,7 @@ public class SplitControllerTest
 		start();
 		split(0);
 
-		assertEquals(List.of("starttimer", "split"), liveSplit.actions());
+		assertEquals(List.of("starttimer", marking(liveSplit), "split"), liveSplit.actions());
 		assertEquals("RealTime", liveSplit.timingMethod());
 	}
 
@@ -372,8 +378,8 @@ public class SplitControllerTest
 	public void aConnectionDropMidDecisionAbandonsTheRestWithoutReplay()
 	{
 		start();
-		// The snapshot (3 queries) and "pausegametime" arrive, then the connection drops.
-		client.dropAfter(4);
+		// The snapshot and "pausegametime" arrive, then the connection drops.
+		client.dropAfter(SNAPSHOT + 1);
 		split(0);
 		assertEquals(0, liveSplit.count("split"));
 		assertTrue(liveSplit.isGameTimePaused());
@@ -547,8 +553,8 @@ public class SplitControllerTest
 	@Test
 	public void aStartThatLiveSplitNeverConfirmedDoesNotClaimTheAttempt()
 	{
-		// The snapshot (3 queries) and "switchto gametime" arrive, but "starttimer" does not.
-		client.dropAfter(4);
+		// The snapshot and "switchto gametime" arrive, but "starttimer" does not.
+		client.dropAfter(SNAPSHOT + 1);
 		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN));
 		assertEquals(Phase.NotRunning, liveSplit.phase());
 		liveSplit.userStart();
@@ -579,6 +585,138 @@ public class SplitControllerTest
 
 		assertEquals(List.of(), reopened.actions());
 		assertEquals(1, reopened.attemptCount());
+	}
+
+	@Test
+	public void anAttemptStartedByHandBeforeTheReconnectionIsNotMistakenForThePlugins()
+	{
+		settings.autoReset = true;
+		start();
+		split(0);
+		FakeLiveSplit reopened = reopenWithAnAttemptStartedByHand();
+		controller.onConnected();
+
+		split(1);
+		split(4);
+		controller.handle(RaidEvent.failed(RaidType.TFA, RUN));
+		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN + 1));
+
+		assertLeftAlone(reopened);
+	}
+
+	@Test
+	public void everyCommandChecksTheAttemptItselfWhenItComesBeforeTheReconnectionCheck()
+	{
+		settings.autoReset = true;
+		List<RaidEvent> firstAfterReconnecting = List.of(split(1, TOTALS[1]), split(4, TOTALS[4]),
+			RaidEvent.failed(RaidType.TFA, RUN), RaidEvent.abandoned(RaidType.TFA, RUN), RaidEvent.runStarted(RaidType.TFA, RUN + 1));
+		for (RaidEvent event : firstAfterReconnecting)
+		{
+			FakeLiveSplit timer = new FakeLiveSplit(5);
+			InMemoryLiveSplitClient connection = new InMemoryLiveSplitClient(timer);
+			SplitController splitter = new SplitController(connection, settings, Runnable::run);
+			splitter.handle(RaidEvent.runStarted(RaidType.TFA, RUN));
+			FakeLiveSplit reopened = new FakeLiveSplit(5);
+			reopened.userStart();
+			assertEquals(timer.attemptCount(), reopened.attemptCount());
+			connection.reopen(reopened);
+
+			splitter.handle(event);
+
+			assertEquals(event.toString(), List.of(), reopened.actions());
+			assertEquals(event.toString(), Phase.Running, reopened.phase());
+		}
+	}
+
+	@Test
+	public void anInterruptedGameTimePauseIsNotReleasedInAnAttemptStartedByHand()
+	{
+		start();
+		freezeGameTime();
+		FakeLiveSplit reopened = reopenWithAnAttemptStartedByHand();
+		// Something else, such as another auto splitter, holds this attempt's game time.
+		reopened.process("pausegametime");
+		int actions = reopened.actions().size();
+		controller.onConnected();
+		assertEquals(0, reopened.count("unpausegametime"));
+		assertTrue(reopened.isGameTimePaused());
+
+		split(1);
+		assertEquals(actions, reopened.actions().size());
+		assertEquals(0, reopened.splitIndex());
+	}
+
+	@Test
+	public void theRunContinuesAfterReconnectingToThePluginsOwnAttempt()
+	{
+		settings.autoReset = true;
+		start();
+		for (int segment = 0; segment < 3; segment++)
+		{
+			split(segment);
+			client.disconnect();
+			reconnect();
+		}
+
+		for (int segment = 0; segment < 3; segment++)
+		{
+			assertEquals(Long.valueOf(TOTALS[segment]), liveSplit.splitGameTime(segment));
+		}
+		assertEquals(0, liveSplit.count("skipsplit"));
+		controller.handle(RaidEvent.failed(RaidType.TFA, RUN));
+		assertEquals(Phase.NotRunning, liveSplit.phase());
+	}
+
+	@Test
+	public void rapidRetriesEachGetAFreshMarkerEvenAcrossReconnections()
+	{
+		Set<UUID> markers = new HashSet<>();
+		for (int retry = 0; retry < 6; retry++)
+		{
+			controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN + retry));
+			markers.add(UUID.fromString(liveSplit.customVariable(LiveSplitCommands.ATTEMPT_MARKER_VARIABLE)));
+			if (retry % 2 == 0)
+			{
+				client.disconnect();
+				reconnect();
+			}
+		}
+
+		assertEquals(6, markers.size());
+		assertEquals(6, liveSplit.attemptCount());
+		assertEquals(5, liveSplit.count("reset"));
+		assertEquals(Phase.Running, liveSplit.phase());
+	}
+
+	@Test
+	public void aStartWhoseMarkerCannotBeReadBackIsNotClaimed()
+	{
+		settings.autoReset = true;
+		liveSplit.ignoreCustomVariables();
+		start();
+		int actions = liveSplit.actions().size();
+
+		split(0);
+		controller.handle(RaidEvent.failed(RaidType.TFA, RUN));
+		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN + 1));
+
+		assertEquals(actions, liveSplit.actions().size());
+		assertEquals(1, liveSplit.attemptCount());
+	}
+
+	@Test
+	public void anAttemptWhoseMarkerChangedIsLeftAlone()
+	{
+		start();
+		split(0);
+		liveSplit.process(LiveSplitCommands.setAttemptMarker(UUID.randomUUID()));
+		int actions = liveSplit.actions().size();
+
+		split(1);
+		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN + 1));
+
+		assertEquals(actions, liveSplit.actions().size());
+		assertEquals(1, liveSplit.attemptCount());
 	}
 
 	// ---- Host and port changes ---------------------------------------------------------------
@@ -641,8 +779,8 @@ public class SplitControllerTest
 	{
 		for (int segment : new int[]{1, 4})
 		{
-			// Snapshot (3), skipsplit, pausegametime, setgametime, split, unpausegametime, confirmation (3).
-			for (int delivered = 1; delivered <= 11 + (segment == 4 ? 2 : 0); delivered++)
+			// Snapshot, skipsplit, pausegametime, setgametime, split, unpausegametime, confirmation.
+			for (int delivered = 1; delivered <= SNAPSHOT + 5 + SNAPSHOT + (segment == 4 ? 2 : 0); delivered++)
 			{
 				String label = "segment " + segment + ", dropped after " + delivered + " commands";
 				FakeLiveSplit timer = new FakeLiveSplit(5);
@@ -712,7 +850,7 @@ public class SplitControllerTest
 		start();
 		freezeGameTime();
 		client.reconnect();
-		client.dropAfter(3);
+		client.dropAfter(SNAPSHOT);
 		controller.onConnected();
 		assertTrue(liveSplit.isGameTimePaused());
 
@@ -884,6 +1022,173 @@ public class SplitControllerTest
 		assertEquals(1, liveSplit.count("split"));
 	}
 
+	// ---- Settings switched off while LiveSplit is being read -----------------------------------
+
+	@Test
+	public void switchingStartOffWhileLiveSplitIsBeingReadSendsNothing()
+	{
+		client.onQuery(() -> settings.autoStart = false);
+		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN));
+
+		assertEquals(List.of(), liveSplit.actions());
+		assertEquals(Phase.NotRunning, liveSplit.phase());
+	}
+
+	@Test
+	public void switchingStartOffWhileLiveSplitIsBeingReadKeepsThePreviousAttempt()
+	{
+		start();
+		split(0);
+		int actions = liveSplit.actions().size();
+		client.onQuery(() -> settings.autoStart = false);
+		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN + 1));
+		assertEquals(actions, liveSplit.actions().size());
+		assertEquals(1, liveSplit.splitIndex());
+
+		// It is still the plugin's own attempt, so the next raid can replace it.
+		settings.autoStart = true;
+		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN + 2));
+		assertEquals(2, liveSplit.attemptCount());
+	}
+
+	@Test
+	public void switchingSplitOffWhileLiveSplitIsBeingReadSendsNothing()
+	{
+		start();
+		int actions = liveSplit.actions().size();
+		client.onQuery(() -> settings.autoSplit = false);
+		split(0);
+		assertEquals(actions, liveSplit.actions().size());
+		assertEquals(0, liveSplit.splitIndex());
+
+		// Nothing was paused, so a reconnection has nothing to release either.
+		client.disconnect();
+		reconnect();
+		assertEquals(actions, liveSplit.actions().size());
+
+		settings.autoSplit = true;
+		split(1);
+		assertNull(liveSplit.splitGameTime(0));
+		assertEquals(Long.valueOf(TOTALS[1]), liveSplit.splitGameTime(1));
+	}
+
+	@Test
+	public void switchingResetOffWhileLiveSplitIsBeingReadSendsNothing()
+	{
+		settings.autoReset = true;
+		start();
+		client.onQuery(() -> settings.autoReset = false);
+		controller.handle(RaidEvent.failed(RaidType.TFA, RUN));
+
+		assertEquals(0, liveSplit.count("reset"));
+		assertEquals(Phase.Running, liveSplit.phase());
+	}
+
+	@Test
+	public void switchingAnActionOffAndOnAgainWhileLiveSplitIsBeingReadSendsNothing()
+	{
+		settings.autoReset = true;
+		client.onQuery(() -> toggle(TimerAction.START));
+		controller.handle(RaidEvent.runStarted(RaidType.TFA, RUN - 1));
+		assertEquals(List.of(), liveSplit.actions());
+
+		start();
+		client.onQuery(() -> toggle(TimerAction.SPLIT));
+		split(0);
+		assertEquals(0, liveSplit.count("split"));
+
+		client.onQuery(() -> toggle(TimerAction.RESET));
+		controller.handle(RaidEvent.failed(RaidType.TFA, RUN));
+		assertEquals(0, liveSplit.count("reset"));
+		assertEquals(Phase.Running, liveSplit.phase());
+	}
+
+	@Test
+	public void actionsStillWaitingWhenTheirSettingIsSwitchedOffStayDropped()
+	{
+		settings.autoReset = true;
+		List<Runnable> queue = new ArrayList<>();
+		startQueued(queue);
+
+		controller.onRaidEvent(split(0, TOTALS[0]));
+		toggle(TimerAction.SPLIT);
+		drain(queue);
+		assertEquals(0, liveSplit.count("split"));
+
+		controller.onRaidEvent(split(1, TOTALS[1]));
+		drain(queue);
+		assertEquals("later splits are not affected", Long.valueOf(TOTALS[1]), liveSplit.splitGameTime(1));
+
+		controller.onRaidEvent(RaidEvent.failed(RaidType.TFA, RUN));
+		toggle(TimerAction.RESET);
+		drain(queue);
+		assertEquals(0, liveSplit.count("reset"));
+
+		controller.onRaidEvent(RaidEvent.runStarted(RaidType.TFA, RUN + 1));
+		toggle(TimerAction.START);
+		drain(queue);
+		assertEquals(1, liveSplit.attemptCount());
+	}
+
+	@Test
+	public void switchingOneActionOffDoesNotDropTheOthers()
+	{
+		List<Runnable> queue = new ArrayList<>();
+		startQueued(queue);
+		controller.onRaidEvent(split(0, TOTALS[0]));
+		toggle(TimerAction.START);
+		toggle(TimerAction.RESET);
+		drain(queue);
+
+		assertEquals(Long.valueOf(TOTALS[0]), liveSplit.splitGameTime(0));
+	}
+
+	/** Switches an action off and straight on again, the way the plugin reports both changes. */
+	private void toggle(TimerAction action)
+	{
+		for (boolean on : new boolean[]{false, true})
+		{
+			switch (action)
+			{
+				case START:
+					settings.autoStart = on;
+					break;
+				case SPLIT:
+					settings.autoSplit = on;
+					break;
+				case RESET:
+					settings.autoReset = on;
+					break;
+			}
+			controller.invalidatePending(action);
+		}
+	}
+
+	/** LiveSplit was closed without saving, reopened, and the user started the timer before the plugin reconnected. */
+	private FakeLiveSplit reopenWithAnAttemptStartedByHand()
+	{
+		client.disconnect();
+		FakeLiveSplit reopened = new FakeLiveSplit(5);
+		reopened.userStart();
+		assertEquals(liveSplit.attemptCount(), reopened.attemptCount());
+		client.reopen(reopened);
+		return reopened;
+	}
+
+	private static void assertLeftAlone(FakeLiveSplit timer)
+	{
+		assertEquals(List.of(), timer.actions());
+		assertEquals(Phase.Running, timer.phase());
+		assertEquals(0, timer.splitIndex());
+		assertEquals(1, timer.attemptCount());
+	}
+
+	/** The command that marked LiveSplit's current attempt as the plugin's. */
+	private static String marking(FakeLiveSplit timer)
+	{
+		return LiveSplitCommands.setAttemptMarker(UUID.fromString(timer.customVariable(LiveSplitCommands.ATTEMPT_MARKER_VARIABLE)));
+	}
+
 	private void startQueued(List<Runnable> queue)
 	{
 		controller = new SplitController(client, settings, queue::add);
@@ -903,7 +1208,7 @@ public class SplitControllerTest
 	/** Loses the connection right after the first split's "pausegametime". */
 	private void freezeGameTime()
 	{
-		client.dropAfter(4);
+		client.dropAfter(SNAPSHOT + 1);
 		split(0);
 		assertTrue(liveSplit.isGameTimePaused());
 	}

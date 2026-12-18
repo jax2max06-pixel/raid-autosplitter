@@ -5,8 +5,9 @@
 package com.raidautosplitter.timing;
 
 /**
- * The timer behaviour the user chose. Read when an event happens and again when it is handled, so
- * turning an action off applies immediately and turning one on applies from the next event.
+ * The timer behaviour the user chose. Read when an event happens and again right before its
+ * commands are sent, so turning an action off applies immediately and turning one on applies from
+ * the next event.
  */
 public interface TimerSettings
 {

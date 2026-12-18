@@ -4,15 +4,19 @@
  */
 package com.raidautosplitter.testing;
 
+import com.google.gson.Gson;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * A simulation of LiveSplit 1.8.37's timer and command server, following
- * {@code CommandServer.ProcessMessage}, {@code TimerModel}, {@code LiveSplitState} and
- * {@code TimeSpanParser} from that release. Real time comes from a manual clock that advances a
+ * {@code CommandServer.ProcessMessage}, {@code TimerModel}, {@code LiveSplitState},
+ * {@code RunMetadata} and {@code TimeSpanParser} from that release. Real time comes from a manual clock that advances a
  * few milliseconds per command, so tests are deterministic and game time can be told apart from
  * real time.
  */
@@ -53,6 +57,9 @@ public final class FakeLiveSplit
 	private String timingMethod = "RealTime";
 	private final Long[] splitRealTimes;
 	private final Long[] splitGameTimes;
+	/** Belongs to the loaded splits, not to an attempt: a reset keeps it, closing LiveSplit loses it. */
+	private final Map<String, String> customVariables = new HashMap<>();
+	private boolean ignoreCustomVariables;
 
 	private final List<String> received = new ArrayList<>();
 	private final List<String> errors = new ArrayList<>();
@@ -151,6 +158,12 @@ public final class FakeLiveSplit
 				return phase.name();
 			case "getattemptcount":
 				return Integer.toString(attemptCount);
+			case "getcustomvariablevalue":
+				String value = customVariables.get(args[1]);
+				return value == null || value.isEmpty() ? "-" : value.replaceAll("\\r\\n?|\\n", " ");
+			case "setcustomvariable":
+				setCustomVariable(message, args);
+				return null;
 			case "ping":
 				return "pong";
 			default:
@@ -189,6 +202,12 @@ public final class FakeLiveSplit
 	{
 		nowMillis += commandStepMillis;
 		pause();
+	}
+
+	/** Drops "setcustomvariable" without an error, like a command LiveSplit could not apply. */
+	public synchronized void ignoreCustomVariables()
+	{
+		ignoreCustomVariables = true;
 	}
 
 	/** Lets real time pass, e.g. while a room is being fought. */
@@ -239,6 +258,11 @@ public final class FakeLiveSplit
 		return timingMethod;
 	}
 
+	public synchronized String customVariable(String name)
+	{
+		return customVariables.get(name);
+	}
+
 	/** Every command received from the plugin, in order. */
 	public synchronized List<String> received()
 	{
@@ -276,6 +300,28 @@ public final class FakeLiveSplit
 	}
 
 	// ---- LiveSplit behaviour ----------------------------------------------------------------
+
+	private void setCustomVariable(String message, String[] args)
+	{
+		String[] options = null;
+		try
+		{
+			// Unlike Gson.fromJson, an adapter rejects malformed JSON, as LiveSplit's parser does.
+			options = args.length < 2 ? null : new Gson().getAdapter(String[].class).fromJson(args[1]);
+		}
+		catch (IOException | RuntimeException e)
+		{
+			// Reported below.
+		}
+		if (options == null || options.length < 2)
+		{
+			errors.add("setcustomvariable could not parse: " + message);
+		}
+		else if (!ignoreCustomVariables)
+		{
+			customVariables.put(options[0], options[1]);
+		}
+	}
 
 	private long realTime()
 	{

@@ -26,7 +26,7 @@ import okhttp3.mockwebserver.RecordedRequest;
  */
 public final class MockLiveSplitServer implements Closeable
 {
-	private final FakeLiveSplit liveSplit;
+	private volatile FakeLiveSplit liveSplit;
 	private MockWebServer server;
 	private int port;
 	private final List<WebSocket> sockets = new CopyOnWriteArrayList<>();
@@ -134,10 +134,17 @@ public final class MockLiveSplitServer implements Closeable
 	 * Kills the server, abruptly breaking open connections as if LiveSplit crashed, then listens
 	 * again on the same port as if LiveSplit was reopened.
 	 */
-	public synchronized void restart() throws IOException
+	public void restart() throws IOException
+	{
+		reopen(liveSplit);
+	}
+
+	/** Like {@link #restart()}, but another LiveSplit instance now answers on the same port. */
+	public synchronized void reopen(FakeLiveSplit other) throws IOException
 	{
 		server.shutdown();
 		sockets.clear();
+		liveSplit = other;
 		server = listen(port);
 	}
 

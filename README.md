@@ -34,7 +34,8 @@ Each of the five stages is one segment, whichever alternative encounter you get:
 
 ### Your own actions in LiveSplit win
 
-Before every command the plugin reads LiveSplit's phase, segment and attempt count.
+Before acting the plugin reads LiveSplit's phase, segment, attempt count and the marker it puts on
+its own attempts (see below).
 
 | You… | The plugin… |
 | --- | --- |
@@ -45,10 +46,16 @@ Before every command the plugin reads LiveSplit's phase, segment and attempt cou
 | finish the run yourself | does not finish it again. |
 | already have an attempt of your own running or paused when a raid starts | leaves it alone and does not time that raid. Reset it before the next raid. |
 
-The plugin only resets an unfinished attempt that it started itself, so quick retries still restart
-the timer. It forgets which attempt is its own when you restart the client or plugin, change the host
-or port, or lose the connection at the very moment the timer starts. If the timer is still running
-after that, reset it once yourself.
+The plugin only controls a running or paused attempt that it started itself, so quick retries still
+restart the timer. To recognise its own attempts, it gives each one a new random ID in a temporary
+LiveSplit custom variable (`raid-auto-splitter-attempt`), which LiveSplit never saves to your splits
+file. The ID, the address and the attempt count must all still match, also after a reconnection. If
+they don't, for example because you closed LiveSplit, reopened it and started the timer yourself, the
+plugin leaves the timer alone.
+
+It forgets which attempt is its own when you restart the client or plugin, change the host or port,
+close LiveSplit or open other splits, or lose the connection at the very moment the timer starts. If
+the timer is still running after that, reset it once yourself.
 
 ### Reliability rules
 
@@ -73,14 +80,17 @@ after that, reset it once yourself.
   runs slightly behind until the next split corrects it. **Connect LiveSplit before the Archive Guardian starts**: a raid whose
   start was missed is not timed.
 - Each event belongs to the connection, address and settings of the moment it happened. If the
-  connection, host or port changes, or the raid or the action is switched off, before the event is
-  handled, nothing is sent for it.
+  connection, host or port changes, or the raid or the action (**Start**, **Split**, **Reset on
+  failure**) is switched off, before its commands are sent, nothing is sent for it. That includes
+  the moment the plugin is waiting for LiveSplit's answers, and switching it straight back on does
+  not bring the event back.
 - LiveSplit answers queries in order; if it ever stops answering, the plugin drops and
   re-establishes the connection so a late answer can never be matched to a later question.
 
 ## Requirements
 
 - LiveSplit **1.8.37** (its built-in WebSocket server; no LiveSplit Server component needed).
+  Versions before 1.8.34 cannot work: they lack the custom variable command the plugin relies on.
 - To build: a **JDK 11** (for example Eclipse Temurin 11). The Gradle wrapper downloads Gradle
   8.10 and the RuneLite dependencies.
 
@@ -107,14 +117,14 @@ console only; they never write to RuneLite's log folder.
 | `TfaChatParserTest` | Every message format captured from real raids (colour tags, both personal-best suffixes), all encounter names and aliases, `h:mm:ss` times. |
 | `TfaDetectorTest` | Simulated RuneLite `ChatMessage` events through RuneLite's own `EventBus`: all 8 routes, exactly one finish, duplicates and messages repeated later, stale/out-of-order messages, other chat types, missed starts, failure/abandon and retries, unknown encounter names. |
 | `TfaRecordedRaidReplayTest` | Unaltered server messages from 8 real raids (3–6 players): every split's Game Time equals the server's `Total:`; back-to-back raids; repeated messages; replay over the real WebSocket client. |
-| `SplitControllerTest` | Start/split/finish/reset decisions against a LiveSplit simulator: exact game time, manual reset/restart/split/undo/pause, attempts the plugin did not start, auto reset, endpoint changes, disconnects after every command of a split, events that went stale while waiting. |
-| `LiveSplitWebSocketClientTest` | The OkHttp WebSocket client against a mock LiveSplit server: ordered answers, reconnection after a close or crash without replay, retrying while LiveSplit is closed, unanswered queries, stop. |
+| `SplitControllerTest` | Start/split/finish/reset decisions against a LiveSplit simulator: exact game time, manual reset/restart/split/undo/pause, attempts the plugin did not start (also in a LiveSplit reopened with the same attempt count), auto reset, endpoint changes, disconnects after every command of a split, events that went stale while waiting, settings switched off while LiveSplit is being read. |
+| `LiveSplitWebSocketClientTest` | The OkHttp WebSocket client against a mock LiveSplit server: ordered answers, attempt markers, reconnection after a close or crash without replay, retrying while LiveSplit is closed, unanswered queries, stop. |
 | `RaidAutoSplitterPluginTest` | The plugin wired by Guice like RuneLite does, driven end to end through the event bus against a mock LiveSplit server; config changes; shutdown. |
 | `SampleSplitsFileTest` | The sample splits file has the five expected segments. |
 
 The LiveSplit simulator (`src/test/java/.../testing/FakeLiveSplit.java`) is a port of the
-relevant parts of LiveSplit 1.8.37's `CommandServer`, `TimerModel`, `LiveSplitState` and
-`TimeSpanParser`, including how game time behaves while paused.
+relevant parts of LiveSplit 1.8.37's `CommandServer`, `TimerModel`, `LiveSplitState`,
+`RunMetadata` and `TimeSpanParser`, including how game time behaves while paused.
 
 ## Set up LiveSplit
 
@@ -180,7 +190,10 @@ game with a real LiveSplit 1.8.37:
    mid-raid and returning; enabling the plugin mid-raid (should not start); starting LiveSplit
    after the Guardian started (that raid stays untimed); a team wipe in the Archive Guardian room.
 5. **Your manual actions during a real run**: reset, split, undo and pause, as in the table above.
-6. **The plugin in a real client**: loading, the settings panel, the connection chat message and
+6. **Recognising its own attempt**: during a raid, stop and restart LiveSplit's WebSocket server; the
+   next room should still split. Then close LiveSplit without saving, reopen it and start the timer
+   yourself; the plugin should leave that timer alone for the rest of the raid and for the next one.
+7. **The plugin in a real client**: loading, the settings panel, the connection chat message and
    reconnecting after closing and reopening LiveSplit.
 
 ## Architecture
@@ -202,8 +215,8 @@ com.raidautosplitter
   manual actions, duplicates and finishing once.
 - **Networking** (`LiveSplitWebSocketClient`) uses RuneLite's injected `OkHttpClient`, matches
   answers to queries in order, and reconnects without replaying.
-- **Configuration** is read when an event happens and again when it is handled; only host/port
-  changes reconnect.
+- **Configuration** is read when an event happens and again right before its commands are sent; only
+  host/port changes reconnect.
 
 ### Adding a raid
 

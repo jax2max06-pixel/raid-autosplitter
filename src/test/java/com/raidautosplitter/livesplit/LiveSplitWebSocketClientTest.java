@@ -8,6 +8,7 @@ import com.raidautosplitter.testing.Await;
 import com.raidautosplitter.testing.FakeLiveSplit;
 import com.raidautosplitter.testing.MockLiveSplitServer;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -78,8 +79,28 @@ public class LiveSplitWebSocketClientTest
 		assertEquals(TimerPhase.RUNNING, snapshot.getPhase());
 		assertEquals(0, snapshot.getSplitIndex());
 		assertEquals(1, snapshot.getAttemptCount());
-		assertEquals(List.of("starttimer", "setgametime 0:00:05.000", "getcurrenttimerphase", "getsplitindex", "getattemptcount"),
-			liveSplit.received());
+		assertEquals("-", snapshot.getAttemptMarker());
+		assertEquals(List.of("starttimer", "setgametime 0:00:05.000", "getcurrenttimerphase", "getsplitindex", "getattemptcount",
+			"getcustomvariablevalue raid-auto-splitter-attempt"), liveSplit.received());
+	}
+
+	@Test
+	public void anAttemptMarkerCanBeReadBackUntilLiveSplitIsReopened() throws Exception
+	{
+		UUID marker = UUID.randomUUID();
+		client.start(server.url());
+		awaitConnected();
+		client.openSession().send("starttimer", LiveSplitCommands.setAttemptMarker(marker));
+		assertEquals(marker.toString(), TimerSnapshot.read(client.openSession()).getAttemptMarker());
+
+		server.dropConnections();
+		Await.until("a reconnection", () -> server.connectionsOpened() == 2 && client.isConnected());
+		assertEquals(marker.toString(), TimerSnapshot.read(client.openSession()).getAttemptMarker());
+
+		server.reopen(new FakeLiveSplit(5));
+		Await.until("a connection to the reopened LiveSplit", () -> server.connectionsOpened() == 3 && client.isConnected());
+		assertEquals("-", TimerSnapshot.read(client.openSession()).getAttemptMarker());
+		assertEquals(List.of(), liveSplit.errors());
 	}
 
 	@Test
@@ -277,6 +298,13 @@ public class LiveSplitWebSocketClientTest
 		assertEquals("setgametime 0:28:04.800", LiveSplitCommands.setGameTime(1_684_800L));
 		assertEquals("setgametime 1:02:03.004", LiveSplitCommands.setGameTime(3_723_004L));
 		assertEquals("setgametime 0:00:00.000", LiveSplitCommands.setGameTime(-5));
+	}
+
+	@Test
+	public void attemptMarkersAreSentAsAJsonArray()
+	{
+		assertEquals("setcustomvariable [\"raid-auto-splitter-attempt\",\"123e4567-e89b-12d3-a456-426614174000\"]",
+			LiveSplitCommands.setAttemptMarker(UUID.fromString("123e4567-e89b-12d3-a456-426614174000")));
 	}
 
 	private void awaitConnected()

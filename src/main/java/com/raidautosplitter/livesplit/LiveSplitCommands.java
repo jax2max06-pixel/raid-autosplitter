@@ -5,6 +5,7 @@
 package com.raidautosplitter.livesplit;
 
 import java.util.Locale;
+import java.util.UUID;
 
 /**
  * LiveSplit 1.8 command-server commands used by the auto splitter. Only the {@code get*} and
@@ -24,6 +25,15 @@ public final class LiveSplitCommands
 	public static final String GET_ATTEMPT_COUNT = "getattemptcount";
 	public static final String PING = "ping";
 
+	/**
+	 * The custom variable that marks an attempt as the plugin's. LiveSplit keeps it with the loaded
+	 * splits and never writes it to the splits file, so it is gone once LiveSplit is closed; a reset
+	 * keeps it.
+	 */
+	public static final String ATTEMPT_MARKER_VARIABLE = "raid-auto-splitter-attempt";
+	/** Answers {@code -} when the variable is not set. */
+	public static final String GET_ATTEMPT_MARKER = "getcustomvariablevalue " + ATTEMPT_MARKER_VARIABLE;
+
 	private LiveSplitCommands()
 	{
 	}
@@ -32,6 +42,12 @@ public final class LiveSplitCommands
 	public static String setGameTime(long millis)
 	{
 		return "setgametime " + formatTime(millis);
+	}
+
+	/** {@code setcustomvariable} takes a JSON array; neither the name nor a UUID needs escaping. */
+	public static String setAttemptMarker(UUID marker)
+	{
+		return "setcustomvariable [\"" + ATTEMPT_MARKER_VARIABLE + "\",\"" + marker + "\"]";
 	}
 
 	static String formatTime(long millis)

@@ -249,6 +249,110 @@ public class RaidAutoSplitterPluginTest
 	}
 
 	@Test
+	public void anAttemptStartedByHandInAReopenedLiveSplitIsLeftAlone() throws Exception
+	{
+		config.autoReset = true;
+		TfaRaidScript raid = TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH);
+		post(raid.lines().subList(0, 1));
+		Await.until("the timer to start", () -> liveSplit.phase() == Phase.Running);
+		// The connection is lost while game time is paused for the first split.
+		server.loseConnectionAfter("pausegametime");
+		server.setRefuseConnections(true);
+		post(raid.lines().subList(1, 2));
+		Await.until("game time to freeze", liveSplit::isGameTimePaused);
+
+		// Reopened on the same port, and started by hand before the plugin gets back in.
+		FakeLiveSplit reopened = new FakeLiveSplit(5);
+		reopened.userStart();
+		assertEquals(liveSplit.attemptCount(), reopened.attemptCount());
+		server.reopen(reopened);
+		server.setRefuseConnections(false);
+		// Messages: connected, lost, connected again.
+		verify(chatMessageManager, timeout(10_000L).times(3)).queue(any());
+		Await.until("the attempt to be checked", () -> reopened.count("getattemptcount") >= 1);
+
+		post(raid.lines().subList(2, 4));
+		eventBus.post(TfaRaidScript.gameMessage(TfaRaidScript.FAILED, raid.endMillis()));
+		Await.never("a command", () -> !reopened.actions().isEmpty(), 500L);
+		assertEquals(Phase.Running, reopened.phase());
+		assertEquals(0, reopened.splitIndex());
+	}
+
+	@Test
+	public void switchingStartOffDropsAStartThatIsStillBeingHandled()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH);
+		server.beforeNextAnswer(() -> setAutoStart(false));
+		post(raid.lines().subList(0, 1));
+
+		Await.until("the start to be considered", () -> liveSplit.count("getattemptcount") >= 1);
+		Await.never("a command", () -> !liveSplit.actions().isEmpty(), 300L);
+	}
+
+	@Test
+	public void switchingSplitOffDropsASplitThatIsStillBeingHandled()
+	{
+		TfaRaidScript raid = startRaid();
+		int actions = liveSplit.actions().size();
+		int queries = liveSplit.count("getattemptcount");
+		server.beforeNextAnswer(() -> setAutoSplit(false));
+		post(raid.lines().subList(1, 2));
+
+		Await.until("the split to be considered", () -> liveSplit.count("getattemptcount") > queries);
+		Await.never("a command", () -> liveSplit.actions().size() > actions, 300L);
+	}
+
+	@Test
+	public void switchingResetOffDropsAResetThatIsStillBeingHandled()
+	{
+		config.autoReset = true;
+		TfaRaidScript raid = startRaid();
+		int queries = liveSplit.count("getattemptcount");
+		server.beforeNextAnswer(() -> setAutoReset(false));
+		eventBus.post(TfaRaidScript.gameMessage(TfaRaidScript.FAILED, raid.startMillis() + 60_000L));
+
+		Await.until("the reset to be considered", () -> liveSplit.count("getattemptcount") > queries);
+		Await.never("a reset", () -> liveSplit.count("reset") > 0, 300L);
+		assertEquals(Phase.Running, liveSplit.phase());
+	}
+
+	@Test
+	public void switchingAnActionOffAndStraightOnAgainStillDropsWhatWasBeingHandled()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH);
+		server.beforeNextAnswer(() ->
+		{
+			setAutoStart(false);
+			setAutoStart(true);
+		});
+		post(raid.lines().subList(0, 1));
+		Await.until("the start to be considered", () -> liveSplit.count("getattemptcount") >= 1);
+		Await.never("a start", () -> !liveSplit.actions().isEmpty(), 300L);
+
+		config.autoReset = true;
+		TfaRaidScript retry = startRaid(raid.startMillis() + 20_000L);
+		int afterStart = liveSplit.count("getattemptcount");
+		server.beforeNextAnswer(() ->
+		{
+			setAutoSplit(false);
+			setAutoSplit(true);
+		});
+		post(retry.lines().subList(1, 2));
+		Await.until("the split to be considered", () -> liveSplit.count("getattemptcount") > afterStart);
+		Await.never("a split", () -> liveSplit.count("split") > 0, 300L);
+
+		int afterSplit = liveSplit.count("getattemptcount");
+		server.beforeNextAnswer(() ->
+		{
+			setAutoReset(false);
+			setAutoReset(true);
+		});
+		eventBus.post(TfaRaidScript.gameMessage(TfaRaidScript.FAILED, retry.startMillis() + 140_000L));
+		Await.until("the reset to be considered", () -> liveSplit.count("getattemptcount") > afterSplit);
+		Await.never("a reset", () -> liveSplit.count("reset") > 0, 300L);
+	}
+
+	@Test
 	public void shuttingDownClosesTheConnectionAndIgnoresLaterEvents() throws Exception
 	{
 		plugin.shutDown();
@@ -257,6 +361,42 @@ public class RaidAutoSplitterPluginTest
 		post(TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH).lines());
 		Await.never("a reconnection or command", () -> server.connectionsOpened() > 1 || !liveSplit.received().isEmpty(), 1_500L);
 		plugin.startUp();
+	}
+
+	private TfaRaidScript startRaid()
+	{
+		return startRaid(System.currentTimeMillis());
+	}
+
+	/** Starts a raid and waits until the plugin has read back the attempt it started. */
+	private TfaRaidScript startRaid(long startMillis)
+	{
+		int queries = liveSplit.count("getattemptcount");
+		TfaRaidScript raid = TfaRaidScript.route(startMillis, TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH);
+		post(raid.lines().subList(0, 1));
+		Await.until("the started attempt to be read back",
+			() -> liveSplit.phase() == Phase.Running && liveSplit.count("getattemptcount") >= queries + 2);
+		// The last answer may still be on its way; its queries must not be taken for the next event's.
+		Await.never("another query", () -> liveSplit.count("getattemptcount") > queries + 2, 100L);
+		return raid;
+	}
+
+	private void setAutoStart(boolean enabled)
+	{
+		config.autoStart = enabled;
+		changed(RaidAutoSplitterConfig.AUTO_START);
+	}
+
+	private void setAutoSplit(boolean enabled)
+	{
+		config.autoSplit = enabled;
+		changed(RaidAutoSplitterConfig.AUTO_SPLIT);
+	}
+
+	private void setAutoReset(boolean enabled)
+	{
+		config.autoReset = enabled;
+		changed(RaidAutoSplitterConfig.AUTO_RESET);
 	}
 
 	private void post(List<TfaRaidScript.Line> lines)
@@ -280,6 +420,9 @@ public class RaidAutoSplitterPluginTest
 		volatile int port;
 		volatile boolean connectionMessages = true;
 		volatile boolean tfaEnabled = true;
+		volatile boolean autoStart = true;
+		volatile boolean autoSplit = true;
+		volatile boolean autoReset;
 
 		@Override
 		public int port()
@@ -297,6 +440,24 @@ public class RaidAutoSplitterPluginTest
 		public boolean tfaEnabled()
 		{
 			return tfaEnabled;
+		}
+
+		@Override
+		public boolean autoStart()
+		{
+			return autoStart;
+		}
+
+		@Override
+		public boolean autoSplit()
+		{
+			return autoSplit;
+		}
+
+		@Override
+		public boolean autoReset()
+		{
+			return autoReset;
 		}
 	}
 }

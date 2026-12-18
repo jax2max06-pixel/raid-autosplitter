@@ -12,6 +12,7 @@ import com.raidautosplitter.detection.tfa.TfaDetector;
 import com.raidautosplitter.livesplit.LiveSplitEndpoint;
 import com.raidautosplitter.livesplit.LiveSplitWebSocketClient;
 import com.raidautosplitter.timing.SplitController;
+import com.raidautosplitter.timing.TimerAction;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -118,9 +119,27 @@ public class RaidAutoSplitterPlugin extends Plugin
 			case RaidAutoSplitterConfig.TFA_ENABLED:
 				updateDetectors();
 				break;
-			default:
-				// Timer options are read live by the controller.
+			case RaidAutoSplitterConfig.AUTO_START:
+				invalidatePending(TimerAction.START);
 				break;
+			case RaidAutoSplitterConfig.AUTO_SPLIT:
+				invalidatePending(TimerAction.SPLIT);
+				break;
+			case RaidAutoSplitterConfig.AUTO_RESET:
+				invalidatePending(TimerAction.RESET);
+				break;
+			default:
+				// The other options are read live.
+				break;
+		}
+	}
+
+	private void invalidatePending(TimerAction action)
+	{
+		SplitController current = controller;
+		if (current != null)
+		{
+			current.invalidatePending(action);
 		}
 	}
 
