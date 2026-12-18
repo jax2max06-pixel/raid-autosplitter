@@ -86,7 +86,7 @@ public interface RaidAutoSplitterConfig extends Config
 	@ConfigItem(
 		keyName = AUTO_START,
 		name = "Start",
-		description = "Start the timer when a raid begins. A finished or abandoned previous attempt is reset first",
+		description = "Start the timer when a raid begins. The plugin's previous attempt is reset first; an attempt you started yourself is left alone",
 		section = timerSection,
 		position = 0
 	)

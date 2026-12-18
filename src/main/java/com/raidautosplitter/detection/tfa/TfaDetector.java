@@ -33,12 +33,34 @@ import net.runelite.client.eventbus.Subscribe;
  * <p>Only live game messages are used. Each message is accepted once (by timestamp and text),
  * out-of-order or stale messages are ignored, each stage splits at most once per run, and no
  * completion is ever used to start a run late.
+ *
+ * <p>A message the server repeats later carries a new timestamp, so it is recognised by the raid
+ * clock instead: {@code Total} runs continuously from the Archive Guardian's start (within a
+ * second of wall-clock time in every recorded raid), which tells whether a message fits the raid
+ * in progress.
  */
 @Slf4j
 public class TfaDetector implements RaidDetector
 {
 	/** Messages older than this are not live (e.g. re-added history) and are ignored. */
 	static final long MAX_MESSAGE_AGE_MILLIS = 60_000L;
+
+	/**
+	 * A party that left without an end message cannot be back at the Archive Guardian this soon
+	 * after the raid's last message, so a start message that arrives sooner is a repeat.
+	 */
+	static final long MIN_RESTART_MILLIS = 10_000L;
+
+	/** Allowed difference between the server's raid time and the time since the start message. */
+	static final long RAID_CLOCK_TOLERANCE_MILLIS = 10_000L;
+
+	/**
+	 * Longest break before an unrecognised encounter that still counts as the very next stage.
+	 * Recorded breaks between these stages last 11 to 72 s. Missing a whole encounter takes over
+	 * 120 s, as the fastest one recorded lasted 108 s.
+	 */
+	static final long MAX_UNKNOWN_ENCOUNTER_BREAK_MILLIS = 90_000L;
+
 	private static final int DUPLICATE_MEMORY = 512;
 
 	private final RaidEventSink sink;
@@ -111,58 +133,75 @@ public class TfaDetector implements RaidDetector
 		switch (event.kind)
 		{
 			case CHALLENGE_STARTED:
-				onChallengeStarted(event);
+				onChallengeStarted(event, timestampMillis);
 				break;
 			case CHALLENGE_COMPLETED:
-				onChallengeCompleted(event);
+				onChallengeCompleted(event, timestampMillis);
 				break;
 			case RAID_COMPLETED:
-				onRaidCompleted(event);
+				onRaidCompleted(event, timestampMillis);
 				break;
 			case RAID_FAILED:
-				onRunEnded(event, RaidEvent.failed(RaidType.TFA, run == null ? 0 : run.id));
+				onRunEnded(RaidEvent.failed(RaidType.TFA, run == null ? 0 : run.id));
 				break;
 			case RAID_ABANDONED:
-				onRunEnded(event, RaidEvent.abandoned(RaidType.TFA, run == null ? 0 : run.id));
+				onRunEnded(RaidEvent.abandoned(RaidType.TFA, run == null ? 0 : run.id));
 				break;
 		}
 		return true;
 	}
 
-	private void onChallengeStarted(TfaChatEvent event)
+	private void onChallengeStarted(TfaChatEvent event, long timestampMillis)
 	{
 		if (event.room != TfaRoom.GUARDIAN)
 		{
 			// Later stages need no start signal: the timer keeps running between encounters.
+			if (event.room != null && run != null && !run.finished)
+			{
+				run.lastMessageAt = timestampMillis;
+			}
 			return;
 		}
-		if (run != null && !run.over)
+		if (run != null)
 		{
-			log.debug("TFA run {} superseded by a new Archive Guardian start", run.id);
+			if (timestampMillis - run.lastMessageAt < MIN_RESTART_MILLIS)
+			{
+				log.debug("Ignoring repeated Archive Guardian start during TFA run {}", run.id);
+				return;
+			}
+			if (!run.finished)
+			{
+				log.debug("TFA run {} superseded by a new Archive Guardian start", run.id);
+			}
 		}
-		run = new Run(++runCounter);
+		run = new Run(++runCounter, timestampMillis);
 		emit(RaidEvent.runStarted(RaidType.TFA, run.id));
 	}
 
-	private void onChallengeCompleted(TfaChatEvent event)
+	private void onChallengeCompleted(TfaChatEvent event, long timestampMillis)
 	{
-		if (run == null || run.over)
+		if (run == null || run.finished)
 		{
 			// Never start late from a completion: the start was missed, so this raid is not timed.
 			log.debug("Ignoring TFA completion outside a timed run: {}", event.text);
 			return;
 		}
-		int stage = stageOf(event);
+		if (isFromEarlierRaid(event, timestampMillis))
+		{
+			log.debug("Ignoring TFA completion from before run {} started: {}", run.id, event.text);
+			return;
+		}
+		int stage = event.room != null ? event.room.stage : stageOfUnknown(event, timestampMillis);
 		if (stage < 0)
 		{
 			log.warn("Ignoring unrecognised TFA completion: {}", event.text);
 			return;
 		}
-		if (stage == 1 && run.completedStage >= 1)
+		if (stage == 1 && run.completedStage >= 1 && timestampMillis - event.totalMillis > run.lastMessageAt)
 		{
-			// A second Guardian completion means a new raid whose start was not seen.
+			// This Guardian fight began after everything seen so far: a new raid whose start was missed.
 			log.debug("TFA run {} interrupted by a new raid without a start message", run.id);
-			run.over = true;
+			run = null;
 			return;
 		}
 		if (stage <= run.completedStage)
@@ -171,56 +210,72 @@ public class TfaDetector implements RaidDetector
 			return;
 		}
 		run.completedStage = stage;
-		boolean last = stage == TfaRoom.STAGE_COUNT;
-		if (last)
-		{
-			run.over = true;
-		}
+		run.completedTotalMillis = event.totalMillis;
+		run.lastMessageAt = timestampMillis;
+		run.finished = stage == TfaRoom.STAGE_COUNT;
 		String name = event.room == null ? event.roomName : event.room.label;
-		emit(RaidEvent.split(RaidType.TFA, run.id, stage - 1, name, event.durationMillis, event.totalMillis, last));
+		emit(RaidEvent.split(RaidType.TFA, run.id, stage - 1, name, event.durationMillis, event.totalMillis, run.finished));
 	}
 
-	private void onRaidCompleted(TfaChatEvent event)
+	private void onRaidCompleted(TfaChatEvent event, long timestampMillis)
 	{
-		if (run == null || run.over)
+		if (run == null || run.finished)
 		{
 			// Normally Ocellus' completion has already finished the run.
 			return;
 		}
+		if (isFromEarlierRaid(event, timestampMillis))
+		{
+			log.debug("Ignoring TFA total from before run {} started: {}", run.id, event.text);
+			return;
+		}
 		log.debug("TFA run {} finished by the total completion message (no Ocellus completion seen)", run.id);
 		run.completedStage = TfaRoom.STAGE_COUNT;
-		run.over = true;
+		run.lastMessageAt = timestampMillis;
+		run.finished = true;
 		emit(RaidEvent.split(RaidType.TFA, run.id, TfaRoom.STAGE_COUNT - 1, TfaRoom.OCELLUS.label, -1, event.totalMillis, true));
 	}
 
-	private void onRunEnded(TfaChatEvent event, RaidEvent ended)
+	private void onRunEnded(RaidEvent ended)
 	{
-		if (run == null || run.over)
+		if (run == null || run.finished)
 		{
 			return;
 		}
-		run.over = true;
+		run = null;
 		emit(ended);
 	}
 
-	/**
-	 * Known encounters map to their stage. An unknown name is only accepted as the next middle
-	 * stage, so an unexpected alternative encounter name still splits in order; the first and
-	 * last stages must always be recognised.
-	 */
-	private int stageOf(TfaChatEvent event)
+	/** A raid time longer than the current run has lasted can only belong to a previous raid. */
+	private boolean isFromEarlierRaid(TfaChatEvent event, long timestampMillis)
 	{
-		if (event.room != null)
-		{
-			return event.room.stage;
-		}
+		return event.totalMillis > timestampMillis - run.startedAt + RAID_CLOCK_TOLERANCE_MILLIS;
+	}
+
+	/**
+	 * An unrecognised encounter name is accepted only as the next middle stage, and only when the
+	 * server's times show that it directly followed the last completed stage of this raid. Anything
+	 * else (a repeat, an encounter after a missed one, another raid's challenge) is not guessed:
+	 * later recognised encounters still split their own stage.
+	 *
+	 * @return the stage, or -1 when it cannot be told
+	 */
+	private int stageOfUnknown(TfaChatEvent event, long timestampMillis)
+	{
 		int next = run.completedStage + 1;
-		if (next >= 2 && next < TfaRoom.STAGE_COUNT)
+		if (next < 2 || next >= TfaRoom.STAGE_COUNT)
 		{
-			log.warn("Unrecognised TFA encounter '{}' treated as stage {}", event.roomName, next);
-			return next;
+			return -1;
 		}
-		return -1;
+		long clockDifference = timestampMillis - run.startedAt - event.totalMillis;
+		long breakBefore = event.totalMillis - event.durationMillis - run.completedTotalMillis;
+		if (Math.abs(clockDifference) > RAID_CLOCK_TOLERANCE_MILLIS
+			|| breakBefore < 0 || breakBefore > MAX_UNKNOWN_ENCOUNTER_BREAK_MILLIS)
+		{
+			return -1;
+		}
+		log.warn("Unrecognised TFA encounter '{}' treated as stage {}", event.roomName, next);
+		return next;
 	}
 
 	private boolean remember(String key)
@@ -244,15 +299,21 @@ public class TfaDetector implements RaidDetector
 		sink.onRaidEvent(event);
 	}
 
+	/** The raid being timed, or the last finished one; a failed or abandoned raid is forgotten. */
 	private static final class Run
 	{
 		final long id;
+		final long startedAt;
+		long lastMessageAt;
 		int completedStage;
-		boolean over;
+		long completedTotalMillis;
+		boolean finished;
 
-		Run(long id)
+		Run(long id, long startedAt)
 		{
 			this.id = id;
+			this.startedAt = startedAt;
+			this.lastMessageAt = startedAt;
 		}
 	}
 }

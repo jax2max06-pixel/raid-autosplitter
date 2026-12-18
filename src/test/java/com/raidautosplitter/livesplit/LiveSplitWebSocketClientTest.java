@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import org.junit.After;
@@ -223,6 +224,31 @@ public class LiveSplitWebSocketClientTest
 			assertEquals(List.of("starttimer", "ping"), other.received());
 			assertEquals(List.of(), liveSplit.received());
 			Await.until("the old server to be closed", () -> server.openConnections() == 0);
+		}
+	}
+
+	@Test
+	public void theEndpointIdSurvivesReconnectionsButNotAddressChanges() throws Exception
+	{
+		client.start(server.url());
+		awaitConnected();
+		long first = client.openSession().endpointId();
+
+		server.dropConnections();
+		Await.until("a reconnection", () -> server.connectionsOpened() == 2 && client.isConnected());
+		assertEquals(first, client.openSession().endpointId());
+
+		try (MockLiveSplitServer otherServer = new MockLiveSplitServer(new FakeLiveSplit(5)))
+		{
+			client.start(otherServer.url());
+			awaitConnected();
+			long second = client.openSession().endpointId();
+			assertNotEquals(first, second);
+
+			client.start(server.url());
+			awaitConnected();
+			assertNotEquals(first, client.openSession().endpointId());
+			assertNotEquals(second, client.openSession().endpointId());
 		}
 	}
 

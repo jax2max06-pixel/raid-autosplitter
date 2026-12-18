@@ -10,9 +10,9 @@ public interface LiveSplitClient
 	boolean isConnected();
 
 	/**
-	 * Opens a session bound to the current connection. Every command of one decision goes through
-	 * one session, so if the connection drops mid-way the rest of that decision is abandoned
-	 * instead of being sent on a later connection.
+	 * Opens a session bound to the current connection, without blocking. Every command of one
+	 * decision goes through one session, so if the connection drops mid-way the rest of that
+	 * decision is abandoned instead of being sent on a later connection.
 	 *
 	 * @throws LiveSplitException when LiveSplit is not connected
 	 */

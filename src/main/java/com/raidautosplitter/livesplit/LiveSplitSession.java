@@ -13,6 +13,13 @@ import java.util.List;
  */
 public interface LiveSplitSession
 {
+	/**
+	 * Identifies the LiveSplit this session talks to. It stays the same across reconnections and
+	 * changes whenever the client is pointed at a host and port, even at one it used before, so
+	 * an attempt count read under one id says nothing about a timer under another.
+	 */
+	long endpointId();
+
 	/** Sends commands that LiveSplit does not answer. */
 	void send(List<String> commands) throws LiveSplitException;
 

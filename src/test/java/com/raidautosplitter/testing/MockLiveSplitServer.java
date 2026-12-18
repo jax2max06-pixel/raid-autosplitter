@@ -11,6 +11,7 @@ import java.net.InetAddress;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
@@ -33,6 +34,8 @@ public final class MockLiveSplitServer implements Closeable
 	private final AtomicInteger connectionAttempts = new AtomicInteger();
 	private volatile boolean refuseConnections;
 	private volatile boolean answerQueries = true;
+	private volatile String loseConnectionAfter;
+	private final AtomicReference<Runnable> beforeNextAnswer = new AtomicReference<>();
 
 	public MockLiveSplitServer(FakeLiveSplit liveSplit) throws IOException
 	{
@@ -106,6 +109,18 @@ public final class MockLiveSplitServer implements Closeable
 		answerQueries = answer;
 	}
 
+	/** Applies the next such command, then loses that connection with everything sent after it. */
+	public void loseConnectionAfter(String command)
+	{
+		loseConnectionAfter = command;
+	}
+
+	/** Runs an action, once, while the plugin is waiting for its next answer. */
+	public void beforeNextAnswer(Runnable action)
+	{
+		beforeNextAnswer.set(action);
+	}
+
 	/** Closes every open connection from the server side, as LiveSplit does when its server stops. */
 	public void dropConnections()
 	{
@@ -134,6 +149,8 @@ public final class MockLiveSplitServer implements Closeable
 
 	private final class ServerSide extends WebSocketListener
 	{
+		private boolean lost;
+
 		@Override
 		public void onOpen(WebSocket webSocket, Response response)
 		{
@@ -144,9 +161,25 @@ public final class MockLiveSplitServer implements Closeable
 		@Override
 		public void onMessage(WebSocket webSocket, String text)
 		{
+			if (lost)
+			{
+				return;
+			}
 			String answer = liveSplit.process(text);
+			if (text.equals(loseConnectionAfter))
+			{
+				loseConnectionAfter = null;
+				lost = true;
+				webSocket.close(1001, "Server stopping");
+				return;
+			}
 			if (answer != null && answerQueries)
 			{
+				Runnable action = beforeNextAnswer.getAndSet(null);
+				if (action != null)
+				{
+					action.run();
+				}
 				webSocket.send(answer);
 			}
 		}

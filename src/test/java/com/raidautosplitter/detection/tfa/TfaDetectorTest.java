@@ -317,6 +317,156 @@ public class TfaDetectorTest
 		assertTrue(events.isEmpty());
 	}
 
+	// ---- Repeated Archive Guardian messages --------------------------------------------------
+
+	@Test
+	public void aRepeatedGuardianStartDoesNotRestartTheRun()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(T0, EZEKIEL, MOIA, XARTH);
+		for (Line line : raid.lines())
+		{
+			play(line);
+			// Repeated with a new timestamp after every message of the raid, even the last one.
+			play(line.timestampMillis + 1_000L, "Challenge started: Archive Guardian.");
+			play(line.timestampMillis + 4_000L, "<col=ef1020>Challenge started: Archive Guardian.</col>");
+		}
+
+		assertEquals(1, starts().size());
+		assertEquals(List.of(0, 1, 2, 3, 4), splitIndexes());
+	}
+
+	@Test
+	public void aRepeatedGuardianCompletionDoesNotEndTheRun()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(T0, EZEKIEL, MOIA, XARTH);
+		String guardian = raid.line("Challenge complete: Archive Guardian").message;
+		for (Line line : raid.lines())
+		{
+			play(line);
+			if (line.timestampMillis > raid.startMillis())
+			{
+				play(line.timestampMillis + 1_000L, guardian);
+			}
+		}
+
+		assertEquals(1, starts().size());
+		assertEquals(List.of(0, 1, 2, 3, 4), splitIndexes());
+		assertEquals(1, splits().stream().filter(RaidEvent::isFinalSplit).count());
+	}
+
+	@Test
+	public void aRetryRightAfterAFailureOrAbandonmentStartsANewRun()
+	{
+		play(T0, "Challenge started: Archive Guardian.");
+		play(T0 + 5_000L, TfaRaidScript.FAILED);
+		play(T0 + 7_000L, "Challenge started: Archive Guardian.");
+		play(T0 + 9_000L, TfaRaidScript.ABANDONED);
+		play(T0 + 11_000L, "Challenge started: Archive Guardian.");
+
+		assertEquals(3, starts().size());
+	}
+
+	@Test
+	public void aRetryWithoutAnEndMessageStartsANewRunOnceItIsPossible()
+	{
+		play(T0, "Challenge started: Archive Guardian.");
+		play(T0 + TfaDetector.MIN_RESTART_MILLIS - 1_000L, "Challenge started: Archive Guardian.");
+		assertEquals(1, starts().size());
+
+		play(T0 + TfaDetector.MIN_RESTART_MILLIS, "Challenge started: Archive Guardian.");
+		assertEquals(2, starts().size());
+	}
+
+	@Test
+	public void messagesRepeatedFromThePreviousRaidDoNotTouchTheNewOne()
+	{
+		TfaRaidScript first = TfaRaidScript.route(T0, EZEKIEL, MOIA, XARTH);
+		play(first.lines());
+		events.clear();
+		TfaRaidScript second = TfaRaidScript.route(first.endMillis() + 60_000L, BORK, DREADNOTH, XARTH);
+		play(second.lines().subList(0, 2));
+		long at = second.lines().get(1).timestampMillis + 1_000L;
+		play(at, first.line("Challenge complete: Ezekiel").message);
+		play(at, first.line("Challenge complete: Ocellus").message);
+		play(at, first.line("Total completion time").message);
+		play(second.lines().subList(2, second.lines().size()));
+
+		assertEquals(1, starts().size());
+		assertEquals(List.of(0, 1, 2, 3, 4), splitIndexes());
+		for (int stage = 0; stage < 5; stage++)
+		{
+			assertEquals(second.cumulativeMillis(stage), splits().get(stage).getCumulativeMillis());
+		}
+	}
+
+	// ---- Unknown encounters ------------------------------------------------------------------
+
+	@Test
+	public void aRepeatedUnknownEncounterAdvancesOnlyOneStage()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(T0, "Newcomer", MOIA, XARTH);
+		String unknown = raid.line("Challenge complete: Newcomer").message;
+		for (Line line : raid.lines())
+		{
+			play(line);
+			if (line.timestampMillis >= raid.line("Challenge complete: Newcomer").timestampMillis)
+			{
+				play(line.timestampMillis + 1_000L, unknown);
+				play(line.timestampMillis + 3_000L, unknown);
+			}
+		}
+
+		assertEquals(List.of(0, 1, 2, 3, 4), splitIndexes());
+		assertEquals("Moia", splits().get(2).getSegmentName());
+		assertEquals(raid.cumulativeMillis(2), splits().get(2).getCumulativeMillis());
+	}
+
+	@Test
+	public void everyMiddleEncounterMayBeUnknownAsLongAsNoneIsMissed()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(T0, "First", "Second", "Third");
+		play(raid.lines());
+
+		assertEquals(List.of(0, 1, 2, 3, 4), splitIndexes());
+		assertEquals(raid.cumulativeMillis(3), splits().get(3).getCumulativeMillis());
+	}
+
+	@Test
+	public void anUnknownEncounterAfterAMissedOneIsNotGuessed()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(T0, EZEKIEL, "Newcomer", XARTH);
+		for (Line line : raid.lines())
+		{
+			if (!line.message.startsWith("Challenge complete: Ezekiel"))
+			{
+				play(line);
+			}
+		}
+
+		// Neither stage 2 nor stage 3 gets the wrong time, and the rest stays on its own segments.
+		assertEquals(List.of(0, 3, 4), splitIndexes());
+		assertEquals(raid.cumulativeMillis(3), splits().get(1).getCumulativeMillis());
+	}
+
+	@Test
+	public void anotherRaidsChallengesDoNotAdvanceAnUnfinishedRun()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(T0, EZEKIEL, MOIA, XARTH);
+		play(raid.lines().subList(0, 2));
+		// Left without an end message; another raid with the same message format follows. Its times
+		// alone would fit right after the Archive Guardian.
+		long later = T0 + 1_200_000L;
+		play(later, "Challenge started: Some Other Path.");
+		play(later + 160_000L, "Challenge complete: Some Other Path. Duration: 2:40.00. Total: 5:00.00");
+
+		assertEquals(List.of(0), splitIndexes());
+	}
+
+	private List<Integer> splitIndexes()
+	{
+		return splits().stream().map(RaidEvent::getSegmentIndex).collect(Collectors.toList());
+	}
+
 	private void play(List<Line> lines)
 	{
 		for (Line line : lines)

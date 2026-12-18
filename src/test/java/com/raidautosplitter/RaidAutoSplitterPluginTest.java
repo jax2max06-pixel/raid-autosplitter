@@ -164,6 +164,91 @@ public class RaidAutoSplitterPluginTest
 	}
 
 	@Test
+	public void aTimerTheUserStartedIsLeftAloneForTheWholeRaid()
+	{
+		liveSplit.userStart();
+		TfaRaidScript raid = TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH);
+		post(raid.lines());
+
+		Await.until("the raid start to be considered", () -> liveSplit.count("getattemptcount") == 1);
+		Await.never("a command", () -> !liveSplit.actions().isEmpty(), 300L);
+		assertEquals(Phase.Running, liveSplit.phase());
+	}
+
+	@Test
+	public void changingThePortMidRaidDoesNotTouchTheOtherLiveSplitsAttempt() throws Exception
+	{
+		FakeLiveSplit other = new FakeLiveSplit(5);
+		other.userStart();
+		try (MockLiveSplitServer otherServer = new MockLiveSplitServer(other))
+		{
+			TfaRaidScript raid = TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH);
+			post(raid.lines().subList(0, 2));
+			Await.until("the first split", () -> liveSplit.splitIndex() == 1);
+			assertEquals(liveSplit.attemptCount(), other.attemptCount());
+
+			config.port = otherServer.port();
+			changed(RaidAutoSplitterConfig.PORT);
+			verify(chatMessageManager, timeout(5_000L).times(2)).queue(any());
+			post(raid.lines().subList(2, raid.lines().size()));
+
+			Await.never("a command", () -> !other.actions().isEmpty(), 500L);
+			assertEquals(Phase.Running, other.phase());
+			assertEquals(1, liveSplit.count("split"));
+		}
+	}
+
+	@Test
+	public void losingTheConnectionMidSplitDoesNotLeaveGameTimeFrozen()
+	{
+		TfaRaidScript raid = TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH);
+		post(raid.lines().subList(0, 1));
+		Await.until("the timer to start", () -> liveSplit.phase() == Phase.Running);
+		server.loseConnectionAfter("pausegametime");
+		post(raid.lines().subList(1, 2));
+		Await.until("game time to freeze", liveSplit::isGameTimePaused);
+
+		Await.until("game time to run again after reconnecting", () -> !liveSplit.isGameTimePaused());
+		assertEquals(0, liveSplit.count("split"));
+
+		post(raid.lines().subList(2, 4));
+		Await.until("the next split", () -> liveSplit.splitIndex() == 2);
+		assertEquals(Long.valueOf(raid.cumulativeMillis(1)), liveSplit.splitGameTime(1));
+	}
+
+	@Test
+	public void disablingTheRaidDropsAStartThatIsStillBeingHandled()
+	{
+		server.beforeNextAnswer(() ->
+		{
+			config.tfaEnabled = false;
+			changed(RaidAutoSplitterConfig.TFA_ENABLED);
+		});
+		post(TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH).lines().subList(0, 2));
+
+		Await.until("the start to be considered", () -> liveSplit.count("getattemptcount") == 1);
+		Await.never("a command", () -> !liveSplit.actions().isEmpty(), 300L);
+	}
+
+	@Test
+	public void changingThePortDropsAStartThatIsStillBeingHandled() throws Exception
+	{
+		FakeLiveSplit other = new FakeLiveSplit(5);
+		try (MockLiveSplitServer otherServer = new MockLiveSplitServer(other))
+		{
+			server.beforeNextAnswer(() ->
+			{
+				config.port = otherServer.port();
+				changed(RaidAutoSplitterConfig.PORT);
+			});
+			post(TfaRaidScript.route(System.currentTimeMillis(), TfaRaidScript.EZEKIEL, TfaRaidScript.MOIA, TfaRaidScript.XARTH).lines().subList(0, 2));
+
+			verify(chatMessageManager, timeout(5_000L).times(2)).queue(any());
+			Await.never("a command", () -> !liveSplit.actions().isEmpty() || !other.actions().isEmpty(), 500L);
+		}
+	}
+
+	@Test
 	public void shuttingDownClosesTheConnectionAndIgnoresLaterEvents() throws Exception
 	{
 		plugin.shutDown();

@@ -170,6 +170,41 @@ public class TfaRecordedRaidReplayTest
 		assertEquals(5, liveSplit.count("split"));
 	}
 
+	@Test
+	public void repeatingEarlierMessagesAlongsideEachRaidMessageChangesNothing()
+	{
+		for (RecordedRaid raid : raids)
+		{
+			FakeLiveSplit liveSplit = new FakeLiveSplit(5);
+			SplitController controller = new SplitController(new InMemoryLiveSplitClient(liveSplit), new TestTimerSettings(), Runnable::run);
+			long[] now = {0};
+			TfaDetector detector = new TfaDetector(controller, () -> now[0]);
+			List<String> seen = new ArrayList<>();
+			for (RecordedEvent event : raid.events)
+			{
+				now[0] = event.timestamp;
+				if (!detector.accept(event.message, event.timestamp))
+				{
+					continue;
+				}
+				seen.add(event.message);
+				// Everything the raid said so far, again, with a fresh timestamp.
+				for (String message : seen)
+				{
+					detector.accept(message, event.timestamp);
+				}
+			}
+
+			assertEquals(1, liveSplit.count("starttimer"));
+			assertEquals(5, liveSplit.count("split"));
+			List<Long> expected = serverTotals(raid);
+			for (int segment = 0; segment < 5; segment++)
+			{
+				assertEquals(expected.get(segment), liveSplit.splitGameTime(segment));
+			}
+		}
+	}
+
 	private static List<RecordedRaid> chronological()
 	{
 		List<RecordedRaid> ordered = new ArrayList<>(raids);

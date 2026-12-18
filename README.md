@@ -16,7 +16,7 @@ only place times appear.
 
 | Game event | LiveSplit |
 | --- | --- |
-| `Challenge started: Archive Guardian.` | Start the timer (a finished or abandoned previous attempt is reset first, which saves it in LiveSplit). Game Time is set to 0. |
+| `Challenge started: Archive Guardian.` | Start the timer and set Game Time to 0. The plugin's own previous attempt, or any finished one, is reset first; that adds it to LiveSplit's attempt history, but you still save the splits file yourself. |
 | `Challenge complete: <room>. Duration: … Total: <t>` | Split the room's stage; that split's Game Time is exactly `<t>`. |
 | Ocellus completed | Final split: the run ends, exactly once. |
 | `The Fractured Archive: Total completion time: …` | Ignored normally; finishes the run only if Ocellus' completion message was missed. |
@@ -43,6 +43,12 @@ Before every command the plugin reads LiveSplit's phase, segment and attempt cou
 | undo a split | does not redo it. The next server split skips the undone segment so later rooms stay on their own rows. |
 | pause the timer | sends no split while paused. |
 | finish the run yourself | does not finish it again. |
+| already have an attempt of your own running or paused when a raid starts | leaves it alone and does not time that raid. Reset it before the next raid. |
+
+The plugin only resets an unfinished attempt that it started itself, so quick retries still restart
+the timer. It forgets which attempt is its own when you restart the client or plugin, change the host
+or port, or lose the connection at the very moment the timer starts. If the timer is still running
+after that, reset it once yourself.
 
 ### Reliability rules
 
@@ -51,11 +57,24 @@ Before every command the plugin reads LiveSplit's phase, segment and attempt cou
   does not post chat events, and messages more than 60 s old are ignored as a second guard.
 - Each message is accepted once (timestamp + text); out-of-order messages, repeated completions
   and completions outside a timed run are ignored. A completion never starts a run late.
+- Messages the server repeats with a new timestamp are recognised by the raid clock (`Total:`
+  counts from the Archive Guardian's start). An Archive Guardian start within 10 s of the raid's
+  last message is a repeat, unless the raid was failed or abandoned; a second Guardian completion
+  ends the run only if that fight began after everything seen so far; and a raid time longer than
+  the current run has lasted belongs to an earlier raid.
+- An unrecognised encounter name is split as the next middle stage only if the server's times show
+  it directly followed the last completed stage. Otherwise it is ignored, and later rooms still
+  split on their own rows.
 - Commands are never queued or replayed. If LiveSplit is not connected when something happens,
   that action is dropped; a dropped split is skipped over by the next one. If the connection
   drops in the middle of one decision, the rest of that decision is abandoned rather than sent on
-  the next connection. **Connect LiveSplit before the Archive Guardian starts**: a raid whose
+  the next connection. The one exception is a Game Time pause the lost connection left behind: it is
+  released on reconnecting, only in the plugin's own attempt, so the clock cannot stay frozen. It
+  runs slightly behind until the next split corrects it. **Connect LiveSplit before the Archive Guardian starts**: a raid whose
   start was missed is not timed.
+- Each event belongs to the connection, address and settings of the moment it happened. If the
+  connection, host or port changes, or the raid or the action is switched off, before the event is
+  handled, nothing is sent for it.
 - LiveSplit answers queries in order; if it ever stops answering, the plugin drops and
   re-establishes the connection so a late answer can never be matched to a later question.
 
@@ -86,9 +105,9 @@ console only; they never write to RuneLite's log folder.
 | Test class | Covers |
 | --- | --- |
 | `TfaChatParserTest` | Every message format captured from real raids (colour tags, both personal-best suffixes), all encounter names and aliases, `h:mm:ss` times. |
-| `TfaDetectorTest` | Simulated RuneLite `ChatMessage` events through RuneLite's own `EventBus`: all 8 routes, exactly one finish, duplicates, stale/out-of-order messages, other chat types, missed starts, failure/abandon, unknown encounter names. |
-| `TfaRecordedRaidReplayTest` | Unaltered server messages from 8 real raids (3–6 players): every split's Game Time equals the server's `Total:`; back-to-back raids; replay over the real WebSocket client. |
-| `SplitControllerTest` | Start/split/finish/reset decisions against a LiveSplit simulator: exact game time, manual reset/restart/split/undo/pause, auto reset, disconnects without replay. |
+| `TfaDetectorTest` | Simulated RuneLite `ChatMessage` events through RuneLite's own `EventBus`: all 8 routes, exactly one finish, duplicates and messages repeated later, stale/out-of-order messages, other chat types, missed starts, failure/abandon and retries, unknown encounter names. |
+| `TfaRecordedRaidReplayTest` | Unaltered server messages from 8 real raids (3–6 players): every split's Game Time equals the server's `Total:`; back-to-back raids; repeated messages; replay over the real WebSocket client. |
+| `SplitControllerTest` | Start/split/finish/reset decisions against a LiveSplit simulator: exact game time, manual reset/restart/split/undo/pause, attempts the plugin did not start, auto reset, endpoint changes, disconnects after every command of a split, events that went stale while waiting. |
 | `LiveSplitWebSocketClientTest` | The OkHttp WebSocket client against a mock LiveSplit server: ordered answers, reconnection after a close or crash without replay, retrying while LiveSplit is closed, unanswered queries, stop. |
 | `RaidAutoSplitterPluginTest` | The plugin wired by Guice like RuneLite does, driven end to end through the event bus against a mock LiveSplit server; config changes; shutdown. |
 | `SampleSplitsFileTest` | The sample splits file has the five expected segments. |
@@ -136,7 +155,7 @@ your installed RuneLite.
 | LiveSplit connection | Host | `127.0.0.1` | Computer running LiveSplit. |
 | | Port | `16834` | LiveSplit's server port. The URL is `ws://<host>:<port>/livesplit`. |
 | | Connection messages | on | Chat message when the connection opens or is lost. |
-| Timer control | Start | on | Start when a raid begins (resetting a previous attempt first). |
+| Timer control | Start | on | Start when a raid begins (resetting the plugin's previous attempt first). |
 | | Split | on | Split on every server-reported room completion; the last one finishes the run. |
 | | Reset on failure | off | Reset when the game confirms failure or abandonment. |
 | | Sync game time | on | Game Time = server raid time at the start and at every split. |
@@ -154,7 +173,7 @@ game with a real LiveSplit 1.8.37:
    chat's `Total:` value.
 2. **Encounters never captured in the recorded logs**: Ezekiel, Moia and Dagon'hai completions.
    Their names come from TFA Splits Tracker's aliases. An unrecognised middle-room name still
-   splits as the next stage (and logs a warning), but please confirm the real names.
+   splits as the next stage if its times fit (and logs a warning), but please confirm the real names.
 3. **Failure and abandonment messages**: the exact wording comes from TFA Splits Tracker and is
    not in the recorded logs. Check with **Reset on failure** on, both by failing and by leaving.
 4. **Edge cases**: dying and respawning (should not end the run); logging out or disconnecting
@@ -183,7 +202,8 @@ com.raidautosplitter
   manual actions, duplicates and finishing once.
 - **Networking** (`LiveSplitWebSocketClient`) uses RuneLite's injected `OkHttpClient`, matches
   answers to queries in order, and reconnects without replaying.
-- **Configuration** is read live on every decision; only host/port changes reconnect.
+- **Configuration** is read when an event happens and again when it is handled; only host/port
+  changes reconnect.
 
 ### Adding a raid
 

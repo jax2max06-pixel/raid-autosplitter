@@ -60,6 +60,7 @@ public class LiveSplitWebSocketClient implements LiveSplitClient
 	private ScheduledFuture<?> pendingReconnect;
 	private int consecutiveFailures;
 	private long connectionCounter;
+	private long endpointId;
 
 	public LiveSplitWebSocketClient(OkHttpClient httpClient, ScheduledExecutorService scheduler, ConnectionListener listener)
 	{
@@ -83,6 +84,7 @@ public class LiveSplitWebSocketClient implements LiveSplitClient
 		synchronized (lock)
 		{
 			this.endpoint = Objects.requireNonNull(endpoint);
+			endpointId++;
 			running = true;
 			consecutiveFailures = 0;
 		}
@@ -160,7 +162,7 @@ public class LiveSplitWebSocketClient implements LiveSplitClient
 			{
 				return;
 			}
-			connection = new Connection(++connectionCounter);
+			connection = new Connection(++connectionCounter, endpointId);
 			connecting = connection;
 			url = endpoint;
 		}
@@ -324,13 +326,15 @@ public class LiveSplitWebSocketClient implements LiveSplitClient
 	private static final class Connection
 	{
 		final long id;
+		final long endpointId;
 		volatile WebSocket socket;
 		private final Deque<CompletableFuture<String>> pending = new ArrayDeque<>();
 		private boolean dropped;
 
-		Connection(long id)
+		Connection(long id, long endpointId)
 		{
 			this.id = id;
+			this.endpointId = endpointId;
 		}
 
 		synchronized void send(List<String> commands) throws LiveSplitException
@@ -405,6 +409,12 @@ public class LiveSplitWebSocketClient implements LiveSplitClient
 		Session(Connection connection)
 		{
 			this.connection = connection;
+		}
+
+		@Override
+		public long endpointId()
+		{
+			return connection.endpointId;
 		}
 
 		@Override

@@ -4,10 +4,13 @@
  */
 package com.raidautosplitter.timing;
 
-/** The timer behaviour the user chose. Read at every decision, so changes apply immediately. */
+/**
+ * The timer behaviour the user chose. Read when an event happens and again when it is handled, so
+ * turning an action off applies immediately and turning one on applies from the next event.
+ */
 public interface TimerSettings
 {
-	/** Start LiveSplit when a raid begins, resetting any previous attempt first. */
+	/** Start LiveSplit when a raid begins, resetting the plugin's previous attempt first. */
 	boolean autoStart();
 
 	/** Split when the server reports a completed segment. */

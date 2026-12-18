@@ -56,6 +56,7 @@ public class RaidAutoSplitterPlugin extends Plugin
 
 	private ScheduledExecutorService executor;
 	private LiveSplitWebSocketClient liveSplit;
+	private volatile SplitController controller;
 	private final List<DetectorRegistration> detectors = new ArrayList<>();
 
 	@Provides
@@ -74,7 +75,7 @@ public class RaidAutoSplitterPlugin extends Plugin
 			return thread;
 		});
 		liveSplit = new LiveSplitWebSocketClient(okHttpClient, executor, this::onConnectionChanged);
-		SplitController controller = new SplitController(liveSplit, new ConfigTimerSettings(config), executor);
+		controller = new SplitController(liveSplit, new ConfigTimerSettings(config), executor);
 
 		// One detector per raid, all feeding the same controller.
 		detectors.add(new DetectorRegistration(new TfaDetector(controller, System::currentTimeMillis), config::tfaEnabled));
@@ -97,6 +98,7 @@ public class RaidAutoSplitterPlugin extends Plugin
 		liveSplit.stop();
 		executor.shutdownNow();
 		liveSplit = null;
+		controller = null;
 		executor = null;
 	}
 
@@ -141,6 +143,11 @@ public class RaidAutoSplitterPlugin extends Plugin
 	private void onConnectionChanged(boolean connected, String endpoint)
 	{
 		log.debug("LiveSplit {} at {}", connected ? "connected" : "disconnected", endpoint);
+		SplitController current = controller;
+		if (connected && current != null)
+		{
+			current.onConnected();
+		}
 		if (config.connectionMessages())
 		{
 			// ChatMessageManager.queue is thread-safe; the message is shown on the next client tick.
@@ -180,6 +187,7 @@ public class RaidAutoSplitterPlugin extends Plugin
 			{
 				eventBus.unregister(detector);
 				detector.reset();
+				controller.cancel(detector.raid());
 			}
 			registered = enable;
 			log.debug("{} detector {}", detector.raid().getDisplayName(), enable ? "enabled" : "disabled");
